@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs ONE scenario (see tests/run.sh), as root inside its own container.
 # "me" is the local user; srv@server1 and srv2@server2 are the remote accounts.
-# shellcheck disable=SC2016  # single-quoted snippets are expanded on the far side
+# shellcheck disable=SC2016,SC2088  # quoted snippets and paths are expanded elsewhere
 
 SCRIPT=/ssh-setup.sh
 LOG=/tmp/ssh-setup.log
@@ -158,6 +158,33 @@ X
     check "no leftover files" no_leftovers
 }
 
+# "me" may replace the private key but not the root-owned .pub beside it.
+test_rotate_pub_not_replaceable() {
+    install -d -m1777 /keys; cp "$ORIG" "$ORIG.pub" /keys/; mv /keys/k.orig /keys/k; mv /keys/k.orig.pub /keys/k.pub
+    chown me: /keys/k; chmod 644 /keys/k.pub
+    write_config <<< "${SERVER1/\~\/.ssh/\/keys}"
+    rotate server1
+    check "fails" refused
+    check "says so" logged "the old key is restored"
+    check "old key still in place" cmp /keys/k "$ORIG"
+    check "no leftover files" test "$(ls /keys)" = $'k\nk.pub'
+}
+
+# User comes from "Host *", and the old key also opens the same-named account.
+test_rotate_inherited_user() {
+    install -d -m700 -o me -g me "$ME"; authorize me < "$ORIG.pub"
+    write_config <<< "Host prod
+    HostName server1
+    IdentityFile ~/.ssh/k
+
+Host *
+    User srv"
+    rotate prod
+    check "succeeds" succeeded
+    check "new key works for the alias's account" key_works "$KEY"
+    check "same-named account untouched" cmp "$ME/authorized_keys" "$ORIG.pub"
+}
+
 # The install command has to survive whatever the remote login shell is.
 rotate_with_login_shell() {
     printf %s "$(cat "$ORIG.pub")" | authorize srv
@@ -213,6 +240,59 @@ test_shared_by_catchall() { shared_by_catchall 'IdentityFile ~/.ssh/k'; }
 test_shared_by_catchall_quoted() { shared_by_catchall 'IdentityFile="~/.ssh/k"'; }
 test_shared_by_catchall_equals() { shared_by_catchall 'identityfile = ~/.ssh/k'; }
 
+shared_by_other_path() {
+    write_config <<< "$SERVER1
+
+Host other
+    HostName server2
+    User srv2
+    IdentityFile $1"
+    rotate server1
+    check "refused" refused
+    check "names the other entry" logged "- other"
+    check "old key kept" old_key_kept
+}
+test_shared_path_env() { shared_by_other_path '${HOME}/.ssh/k'; }
+test_shared_path_home_token() { shared_by_other_path '%d/.ssh/k'; }
+test_shared_path_user_tilde() { shared_by_other_path '~me/.ssh/k'; }
+test_shared_path_host_tokens() { as me ln -s k "$ME/k-server2-srv2-other"; shared_by_other_path '~/.ssh/k-%h-%r-%n'; }
+
+# An entry with no IdentityFile falls back to ssh's default key names.
+default_key_config() {
+    as me mv "$KEY" "$ME/id_ed25519"; as me mv "$KEY.pub" "$ME/id_ed25519.pub"; KEY=$ME/id_ed25519
+    write_config <<< "${SERVER1/ssh\/k/ssh\/id_ed25519}
+
+Host other
+    HostName server2
+    User srv2
+$1"
+}
+test_shared_default_key() {
+    default_key_config ""
+    rotate server1
+    check "refused" refused
+    check "names the other entry" logged "- other"
+    check "old key kept" old_key_kept
+}
+test_default_key_not_shared() {
+    default_key_config "    IdentityFile ~/.ssh/something_else"
+    rotate server1
+    check "succeeds" succeeded
+    check "new key works" key_works "$KEY"
+}
+
+test_shared_through_quoted_include() {
+    as me mkdir "$ME/conf files"
+    printf 'Host inc\n  HostName server2\n  User srv2\n  IdentityFile ~/.ssh/k\n' > "$ME/conf files/a.conf"
+    chown me: "$ME/conf files/a.conf"
+    write_config <<< "Include \"conf files/*.conf\"
+$SERVER1"
+    rotate server1
+    check "refused" refused
+    check "names the included entry" logged "- inc"
+    check "old key kept" old_key_kept
+}
+
 test_shared_through_include() {
     as me mkdir "$ME/conf.d"
     printf 'Host inc\n  HostName server2\n  User srv2\n  IdentityFile ~/.ssh/k\n' > "$ME/conf.d/a.conf"
@@ -231,7 +311,7 @@ test_shared_unreadable_include() {
 Include z"
     rotate server1
     check "refused" refused
-    check "says why" logged "Could not read all of your SSH config"
+    check "says why" logged "ssh could not resolve the entry"
     check "old key kept" old_key_kept
 }
 

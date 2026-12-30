@@ -524,21 +524,84 @@ key_authenticates() {
     ' <<< "$out"
 }
 
+# awk helpers that split an ssh_config line the way ssh does: "Keyword value" or
+# "Keyword = value", arguments optionally quoted, "#" starting a trailing comment.
+AWK_SSH_ARGS='
+    function ssh_keyword(line) {
+        sub(/^[[:space:]]+/, "", line)
+        return match(line, /^[A-Za-z]+/) ? tolower(substr(line, 1, RLENGTH)) : ""
+    }
+    function ssh_args(line, args,   n, t) {
+        sub(/^[[:space:]]*[A-Za-z]+[[:space:]]*=?[[:space:]]*/, "", line)
+        while (match(line, /"[^"]*"|\047[^\047]*\047|[^[:space:]]+/)) {
+            t = substr(line, RSTART, RLENGTH); line = substr(line, RSTART + RLENGTH)
+            if (t ~ /^#/) break
+            if (t ~ /^".*"$/ || t ~ /^\047.*\047$/) t = substr(t, 2, length(t) - 2)
+            args[++n] = t
+        }
+        return n + 0
+    }
+'
+
+# Expand "~", ${VAR} and %-tokens in ssh_config path $1 as ssh would. The tokens
+# that depend on the connection are only expanded given a config alias in $2.
+expand_ssh_path() {
+    local path="$1" alias="${2:-}" out="" token var home
+    case "$path" in
+        \~/*) path="$HOME/${path:2}" ;;
+        \~*)  home="${path%%/*}"
+               home=$(getent passwd "${home:1}" | cut -d: -f6) || home=""
+               [[ -n "$home" ]] && path="$home/${path#*/}" ;;
+    esac
+    if [[ -n "$alias" && "$path" == *%[hpr]* ]]; then
+        resolve_ssh_config "$alias" || alias=""
+    fi
+    while [[ "$path" =~ ^([^%\$]*)(%.|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$)(.*)$ ]]; do
+        out+="${BASH_REMATCH[1]}"; token="${BASH_REMATCH[2]}"
+        var="${BASH_REMATCH[3]}"; path="${BASH_REMATCH[4]}"
+        case "$token" in
+            '${'*) out+="${!var-}" ;;
+            %%)    out+="%" ;;
+            %d)    out+="$HOME" ;;
+            %u)    out+="$CURRENT_USER" ;;
+            %h)    out+="${alias:+$CFG_HOSTNAME}" ;;
+            %n)    out+="$alias" ;;
+            %p)    out+="${alias:+$CFG_PORT}" ;;
+            %r)    out+="${alias:+$CFG_USER}" ;;
+            *)     out+="$token" ;;
+        esac
+    done
+    printf '%s\n' "$out$path"
+}
+
 # Print ssh config file $1 and, recursively, every file it Includes.
 config_files() {
     local file="$1" depth="${2:-0}" pattern
     [[ -f "$file" ]] && (( depth < 16 )) || return 0
     printf '%s\n' "$file"
     while IFS= read -r pattern; do
-        pattern="${pattern/#\~/$HOME}"
+        pattern=$(expand_ssh_path "$pattern")
         [[ "$pattern" == /* ]] || pattern="$SSH_DIR/$pattern"
         while IFS= read -r file; do
             config_files "$file" $((depth + 1))
         done < <(compgen -G "$pattern")
-    done < <(awk "$AWK_HOST_FUNCS"'
-        { sub(/=/, " ") }
-        tolower($1) == "include" { for (i = 2; i <= NF; i++) print unquote($i) }
+    done < <(awk "$AWK_SSH_ARGS"'
+        ssh_keyword($0) == "include" { n = ssh_args($0, a); for (i = 1; i <= n; i++) print a[i] }
     ' "$file")
+}
+
+# Print the IdentityFile paths ssh would use with arguments $@.
+identity_files() {
+    ssh -G "$@" 2>/dev/null | awk 'tolower($1) == "identityfile" { sub(/^[^ ]+ /, ""); print }'
+}
+
+# Return success if one of the key paths on stdin, as used by alias $2, is file $1.
+paths_include() {
+    local path
+    while IFS= read -r path; do
+        [[ "$(readlink -m -- "$(expand_ssh_path "$path" "${2:-}")")" == "$1" ]] && return 0
+    done
+    return 1
 }
 
 # Print where a connection to config alias $1 ends up, for comparing two aliases.
@@ -557,33 +620,46 @@ ssh_destination() {
 # would lose access. Patterns and Match blocks can cover any host, so they always
 # count; further aliases for the same account on the same server don't.
 other_key_users() {
-    local target="$1" key target_dest file name path
+    local target="$1" key target_dest file name path alias default_key=false
     key=$(readlink -m -- "$2")
     target_dest=$(ssh_destination "$target") || target_dest=""
+    # Entries that name no key at all use ssh's defaults (~/.ssh/id_ed25519, ...).
+    paths_include "$key" < <(identity_files -F /dev/null localhost) && default_key=true
 
+    # One "entry<TAB>path" line per IdentityFile, with an empty path for a Host
+    # block that has none.
     while IFS= read -r file; do
-        awk "$AWK_HOST_FUNCS"'
+        awk "$AWK_SSH_ARGS"'
+            function end_block(   i) {
+                if (is_host && !found) for (i = 1; i <= n; i++) print names[i] "\t"
+                is_host = found = n = 0
+            }
             BEGIN { n = 1; names[1] = "* (settings outside any Host block)" }
-            /^[[:space:]]*#/ { next }
-            # "Keyword=value" and "Keyword = value" are legal too
-            { sub(/^[[:space:]]*[A-Za-z]+[[:space:]]*=/, "&\t"); sub(/=\t/, " ") }
-            tolower($1) == "host" {
-                n = 0
-                for (i = 2; i <= NF; i++) if ($i !~ /^"?!/) names[++n] = unquote($i)
-                next
+            { kw = ssh_keyword($0) }
+            kw == "host" {
+                end_block(); is_host = 1
+                m = ssh_args($0, a)
+                for (i = 1; i <= m; i++) if (a[i] !~ /^!/) names[++n] = a[i]
             }
-            tolower($1) == "match" { n = 1; $1 = $1; names[1] = $0; next }
-            tolower($1) == "identityfile" {
-                $1 = ""; sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "")
-                for (i = 1; i <= n; i++) print names[i] "\t" unquote($0)
+            kw == "match" { end_block(); $1 = $1; n = 1; names[1] = $0 }
+            kw == "identityfile" && ssh_args($0, a) {
+                found = 1
+                for (i = 1; i <= n; i++) print names[i] "\t" a[1]
             }
+            END { end_block() }
         ' "$file"
     done < <(config_files "$SSH_CONFIG") | while IFS=$'\t' read -r name path; do
         [[ "$name" == "$target" ]] && continue
-        path="${path/#\~/$HOME}"; path="${path/#%d/$HOME}"
-        [[ "$(readlink -m -- "$path")" == "$key" ]] || continue
-        if [[ "$name" != *[*?\ ]* && -n "$target_dest" \
-                && "$(ssh_destination "$name")" == "$target_dest" ]]; then
+        alias="$name"
+        [[ "$name" == *[*?\ ]* ]] && alias=""
+        if [[ -n "$path" ]]; then
+            paths_include "$key" "$alias" <<< "$path" || continue
+        else
+            [[ "$default_key" == true && -n "$alias" ]] || continue
+            paths_include "$key" "$alias" < <(identity_files "$alias") || continue
+        fi
+        if [[ -n "$alias" && -n "$target_dest" \
+                && "$(ssh_destination "$alias")" == "$target_dest" ]]; then
             continue
         fi
         printf '%s\n' "$name"
@@ -614,9 +690,13 @@ do_rotate() {
         return 1
     fi
 
-    hostname=$(config_get "$target" HostName); hostname="${hostname:-$target}"
-    user=$(config_get "$target" User);         user="${user:-$CURRENT_USER}"
-    port=$(config_get "$target" Port);         port="${port:-22}"
+    # Ask ssh where the alias leads: a User or Port inherited from "Host *" counts
+    # too, and rotating some other account's key would cut this one off.
+    if ! resolve_ssh_config "$target"; then
+        print_error "ssh could not resolve the entry '$target'. Check it with: ssh -G $target"
+        return 1
+    fi
+    hostname="$CFG_HOSTNAME"; user="$CFG_USER"; port="$CFG_PORT"
     old_key=$(config_get "$target" IdentityFile)
     old_key="${old_key/#\~/$HOME}"
 
@@ -766,18 +846,18 @@ do_rotate() {
         rm -f "$new_key" "$new_key.pub"
         return 1
     fi
-    [[ -f "$old_pub" ]] && mv "$old_pub" "$backup_key.pub"
-    if ! mv "$new_key" "$old_key" || ! mv "$new_key.pub" "$old_pub" \
+    if { [[ -f "$old_pub" ]] && ! mv "$old_pub" "$backup_key.pub"; } \
+            || ! mv "$new_key" "$old_key" || ! mv "$new_key.pub" "$old_pub" \
             || ! key_authenticates "$old_key" "$user@$hostname" "$port"; then
         if [[ -f "$backup_key" ]]; then
             mv -f "$backup_key" "$old_key"
-            [[ -f "$backup_key.pub" ]] && mv -f "$backup_key.pub" "$old_pub"
+            if [[ -f "$backup_key.pub" ]]; then mv -f "$backup_key.pub" "$old_pub"; fi
             rm -f "$new_key" "$new_key.pub"
-            print_error "The new key stopped working once in place. Rotation undone; the old key is restored."
+            print_error "The new key could not be put in place, or stopped working there. Rotation undone; the old key is restored."
             print_warning "The new public key is still on the ${provider/ssh/server}; remove it manually if desired."
         else
-            print_error "The new key stopped working once in place. There was no old private key to restore,"
-            print_error "so the new key was kept: $old_key"
+            print_error "The new key could not be put in place, or stopped working there. With no old private key"
+            print_error "to go back to, nothing was undone; look for the new key at $old_key or $new_key"
         fi
         return 1
     fi
