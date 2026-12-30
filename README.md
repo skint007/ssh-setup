@@ -153,13 +153,15 @@ failure can never lock you out:
 2. Install the new public key on the server — authenticating with the **old**
    key for a seamless, non-interactive copy (falling back to `ssh-copy-id` or a
    password prompt if the old key no longer works).
-3. **Verify the new key authenticates** — and only then proceed. If it doesn't,
-   the rotation aborts, the old key is left fully intact, and the temporary new
-   key is removed.
-4. Delete the old local key and move the new key into the original filename — so
-   the entry's `IdentityFile` needs no edit. The comment line heading the `Host`
-   block is refreshed to `(rotated <date>)`, so the config itself shows when the
-   key was last rotated.
+3. **Verify the new key authenticates** — and only then proceed. The server has to
+   accept that exact key; a login that succeeds with another key from your SSH
+   config or agent doesn't count. If it fails, the rotation aborts, the old key is
+   left fully intact, and the temporary new key is removed.
+4. Move the new key into the original filename — so the entry's `IdentityFile`
+   needs no edit — and check it once more from there. Only then is the old local
+   key deleted; if the check fails, the old key is put back. The comment line
+   heading the `Host` block is refreshed to `(rotated <date>)`, so the config
+   itself shows when the key was last rotated.
 5. Remove the old public key from the server's `authorized_keys`.
 
 The old key is only deleted **after** the new key is confirmed working, so a
@@ -167,6 +169,12 @@ failed rotation never costs you the old key. Because the new key reuses the old
 key's filename, your `Host` entry and the `ssh <alias>` command keep working
 unchanged. Once rotation completes, the old key no longer grants access anywhere
 — it's gone locally and removed from the server.
+
+**Shared keys are refused.** Rotation replaces the key file but only updates the
+one server, so if another `Host` entry (including wildcard, `Match` and `Include`d
+ones) uses the same key for a different login, nothing is changed and those
+entries are listed. Give the entry its own key first, then rotate that. Several
+aliases for the same account on the same server are fine.
 
 > **Note:** FIDO/hardware-backed keys (`sk-ssh-ed25519`, `sk-ecdsa-*`) can't be
 > rotated by this script and are reported as such. If the old key has a
