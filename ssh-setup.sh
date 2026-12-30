@@ -28,18 +28,20 @@ APPEND_KEY_CMD="exec sh -c 'umask 077; f=\"\$HOME/.ssh/authorized_keys\"; mkdir 
 
 # Print the remote command that removes the key with base64 blob $1 from
 # authorized_keys. Same rules: one line, run through sh. Its last line of output
-# is REMOVED, ABSENT (key not listed), NOFILE, ONLYKEY (refused: nothing would be
-# left) or FAILED (file left as it was).
+# is REMOVED, ABSENT (key not listed), NOFILE, ONLYKEY (refused: only comments or
+# blank lines would be left) or FAILED (file left as it was).
+# The sizes are compared because BusyBox grep exits 0 even if the disk fills up
+# partway: what was kept plus what was dropped has to cover the whole file.
 remove_key_cmd() {
-    printf '%s' "exec sh -c 'f=\"\$HOME/.ssh/authorized_keys\"; " \
-        "if [ ! -f \"\$f\" ]; then echo NOFILE; exit; fi; " \
-        "grep -qF \"$1\" \"\$f\" || { echo ABSENT; exit; }; " \
-        "{ rm -f \"\$f.tmp\" && touch \"\$f.tmp\"; } || { echo FAILED; exit; }; " \
-        "grep -vF \"$1\" \"\$f\" > \"\$f.tmp\"; " \
-        "if [ \$? -gt 1 ]; then rm -f \"\$f.tmp\"; echo FAILED; " \
-        "elif [ ! -s \"\$f.tmp\" ]; then rm -f \"\$f.tmp\"; echo ONLYKEY; " \
-        "elif mv \"\$f.tmp\" \"\$f\" && chmod 600 \"\$f\"; then echo REMOVED; " \
-        "else echo FAILED; fi'"
+    printf '%s' "exec sh -c 'umask 077; LC_ALL=C; export LC_ALL; f=\"\$HOME/.ssh/authorized_keys\"; t=\"\$f.tmp\"; " \
+        "fail() { rm -f \"\$t\"; echo FAILED; exit; }; " \
+        "[ -f \"\$f\" ] || { echo NOFILE; exit; }; " \
+        "grep -qF \"$1\" \"\$f\"; case \$? in 0) ;; 1) echo ABSENT; exit ;; *) fail ;; esac; " \
+        "rm -f \"\$t\" && touch \"\$t\" || fail; " \
+        "grep -vF \"$1\" \"\$f\" > \"\$t\"; [ \$? -le 1 ] || fail; " \
+        "[ \$((\$(grep -F \"$1\" \"\$f\" | wc -c) + \$(wc -c < \"\$t\"))) -ge \$(wc -c < \"\$f\") ] || fail; " \
+        "grep -q \"^[[:space:]]*[^#[:space:]]\" \"\$t\" || { rm -f \"\$t\"; echo ONLYKEY; exit; }; " \
+        "mv -f \"\$t\" \"\$f\" || fail; echo REMOVED'"
 }
 
 # Colors for output
@@ -794,8 +796,8 @@ do_rotate() {
 
     if [[ -f "$old_pub" ]]; then
         old_type=$(awk '{print $1}' "$old_pub")
-        old_blob=$(awk '{print $2}' "$old_pub")
-        old_comment=$(cut -d' ' -f3- "$old_pub")
+        old_blob=$(tr -d '\r' < "$old_pub" | awk '{print $2}')
+        old_comment=$(tr -d '\r' < "$old_pub" | cut -d' ' -f3-)
     else
         old_type=""
         old_blob=""
@@ -948,9 +950,14 @@ do_rotate() {
         result=$(ssh "${ROTATE_SSH_OPTS[@]}" -n -i "$old_key" -p "$port" -o IdentitiesOnly=yes \
                 -o BatchMode=yes "$user@$target" "$(remove_key_cmd "$old_blob")") || result=""
         # Last line only: the account's shell startup files may print things too
-        if [[ "${result##*$'\n'}" == @(REMOVED|ABSENT) ]]; then
+        result="${result##*$'\n'}"
+        if [[ "$result" == REMOVED ]]; then
             old_removed=true
             print_success "Old key removed from the server."
+        elif [[ "$result" == @(ABSENT|NOFILE) ]]; then
+            print_warning "The old key isn't in ~/.ssh/authorized_keys on the server. If the server keeps keys"
+            print_warning "anywhere else, it may still be accepted. Look for this key there:"
+            echo "  $old_blob"
         else
             print_warning "Could not remove the old key automatically. On the server, delete the"
             print_warning "authorized_keys line containing this key:"
@@ -1005,7 +1012,7 @@ do_remove_key() {
 
     # Resolve the key blob to remove: a literal string wins, else a .pub file.
     if [[ -n "$REMOVE_KEY_LITERAL" ]]; then
-        blob=$(awk '{print ($2 != "" ? $2 : $1)}' <<< "$REMOVE_KEY_LITERAL")
+        blob=$(tr -d '\r' <<< "$REMOVE_KEY_LITERAL" | awk '{print ($2 != "" ? $2 : $1)}')
         desc="(literal key)"
     else
         pub="${REMOVE_PUBKEY:-$HOME/.ssh/id_ed25519.pub}"
@@ -1015,7 +1022,7 @@ do_remove_key() {
             print_info "Pass --pubkey <file> or --key '<ssh-... AAAA...>'."
             return 1
         fi
-        blob=$(awk '{print $2}' "$pub")
+        blob=$(tr -d '\r' < "$pub" | awk '{print $2}')
         desc="$pub"
     fi
     # It goes into a remote command, so accept nothing but base64
@@ -1035,7 +1042,7 @@ do_remove_key() {
 
     # -n keeps ssh off our stdin (safe if ever called in a loop); no BatchMode,
     # so a passphrase/password prompt can still appear for the auth key.
-    if ! result=$(ssh "${SSH_NOMUX[@]}" -n "${ssh_auth[@]}" -p "$port" \
+    if ! result=$(ssh "${ROTATE_SSH_OPTS[@]}" -n "${ssh_auth[@]}" -p "$port" \
             -o ConnectTimeout=10 "$user@$hostname" "$(remove_key_cmd "$blob")"); then
         print_error "Could not connect to $user@$hostname:$port to remove the key."
         return 1

@@ -290,32 +290,103 @@ Host server2
 
 # --- removing a key -------------------------------------------------------------
 
+KEYS=/home/srv/.ssh/authorized_keys
+# Authorize the main key plus "extra", with any text on stdin above them
+authorize_extra() { new_key extra; cat - "$ORIG.pub" "$ME/extra.pub" | authorize srv; cp "$KEYS" /root/before; }
+remove_key() { as me bash "$SCRIPT" --remove-key --alias server1 --pubkey "$1" </dev/null >"$LOG" 2>&1; rc=$?; }
+keys_unchanged() { cmp "$KEYS" /root/before; }
+
 remove_key_with_login_shell() {
-    new_key extra; cat "$ORIG.pub" "$ME/extra.pub" | authorize srv
+    authorize_extra </dev/null
     usermod -s "$(command -v "$1")" srv
     write_config <<< "$SERVER1"
-    as me bash "$SCRIPT" --remove-key --alias server1 --pubkey "$ME/extra.pub" </dev/null >"$LOG" 2>&1; rc=$?
+    remove_key "$ME/extra.pub"
     check "succeeds" succeeded
-    check "only that key removed" cmp /home/srv/.ssh/authorized_keys "$ORIG.pub"
-    as me bash "$SCRIPT" --remove-key --alias server1 --pubkey "$KEY.pub" </dev/null >"$LOG" 2>&1; rc=$?
+    check "only that key removed" cmp "$KEYS" "$ORIG.pub"
+    check "mode 600" test "$(stat -c %a "$KEYS")" = 600
+    remove_key "$KEY.pub"
     check "refuses to remove the last key" refused
     check "says why" logged "ONLY authorized key"
     check "last key still works" key_works "$KEY"
 }
-# With bash as sh (Arch, Fedora), a failed redirect looks like "no lines left".
-test_remove_key_read_only_dir() {
-    ln -sf bash /bin/sh
-    new_key extra; cat "$ORIG.pub" "$ME/extra.pub" | authorize srv
-    cp /home/srv/.ssh/authorized_keys /root/before; chmod 500 /home/srv/.ssh
-    write_config <<< "$SERVER1"
-    as me bash "$SCRIPT" --remove-key --alias server1 --pubkey "$ME/extra.pub" </dev/null >"$LOG" 2>&1; rc=$?
-    check "fails" refused
-    check "says why" logged "Could not update authorized_keys"
-    check "file unchanged" cmp /home/srv/.ssh/authorized_keys /root/before
-}
 test_remove_key_bash() { remove_key_with_login_shell bash; }
 test_remove_key_tcsh() { remove_key_with_login_shell tcsh; }
 test_remove_key_fish() { remove_key_with_login_shell fish; }
+
+# Comments and blank lines left behind don't count as another key.
+test_remove_key_last_beside_comment() {
+    printf '# managed keys\n\n%s\n' "$(cat "$ORIG.pub")" | authorize srv
+    write_config <<< "$SERVER1"
+    remove_key "$KEY.pub"
+    check "refused" refused
+    check "says why" logged "ONLY authorized key"
+    check "key still works" key_works "$KEY"
+}
+
+# With bash as sh (Arch, Fedora), a failed redirect looks like "no lines left".
+test_remove_key_read_only_dir() {
+    ln -sf bash /bin/sh
+    authorize_extra </dev/null; chmod 500 /home/srv/.ssh
+    write_config <<< "$SERVER1"
+    remove_key "$ME/extra.pub"
+    check "fails" refused
+    check "says why" logged "Could not update authorized_keys"
+    check "file unchanged" keys_unchanged
+}
+
+# BusyBox grep exits 0 even when the disk fills up halfway through its output.
+test_remove_key_disk_full() {
+    local grep; grep=$(command -v grep)
+    cat > /usr/local/bin/grep <<X
+#!/bin/sh
+case "\$1" in -v*) $grep "\$@" | head -c 40 ;; *) exec $grep "\$@" ;; esac
+X
+    chmod 755 /usr/local/bin/grep
+    authorize_extra </dev/null
+    write_config <<< "$SERVER1"
+    remove_key "$ME/extra.pub"
+    check "fails" refused
+    check "says why" logged "Could not update authorized_keys"
+    check "file unchanged" keys_unchanged
+}
+
+test_remove_key_unreadable_file() {
+    authorize_extra </dev/null
+    as srv cp "$KEYS" "${KEYS}2"; chmod 000 "$KEYS"      # logs in through authorized_keys2
+    write_config <<< "$SERVER1"
+    remove_key "$ME/extra.pub"
+    check "fails" refused
+    check "says why" logged "Could not update authorized_keys"
+}
+
+test_remove_key_forced_tty() {
+    authorize_extra </dev/null
+    write_config <<< "$SERVER1
+    RequestTTY force"
+    remove_key "$ME/extra.pub"
+    check "succeeds" succeeded
+    check "only that key removed" cmp "$KEYS" "$ORIG.pub"
+}
+
+# The old key is somewhere the cleanup doesn't look, so it still works.
+test_rotate_old_key_elsewhere() {
+    mv "$KEYS" "${KEYS}2"
+    write_config <<< "$SERVER1"
+    rotate server1
+    check "succeeds" succeeded
+    check "new key works" key_works "$KEY"
+    check "admits the old key wasn't removed" logged "Old key NOT removed"
+    check "doesn't claim it was" not logged "Old key removed from the server"
+}
+
+test_rotate_crlf_pub() {
+    printf '%s\r\n' "$(cut -d' ' -f1,2 "$ORIG.pub")" > "$KEY.pub"
+    write_config <<< "$SERVER1"
+    rotate server1
+    check "succeeds" succeeded
+    check "new key works" key_works "$KEY"
+    check "old key removed from server" not old_key_authorized
+}
 
 # --- keys shared between entries ----------------------------------------------
 
