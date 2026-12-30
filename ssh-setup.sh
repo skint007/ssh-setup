@@ -480,8 +480,9 @@ gh_preflight() {
 
 # Rotation connects by config alias, so what it installs and verifies is what
 # "ssh <alias>" will use. Switch off the interactive extras an entry may carry: a
-# RemoteCommand would clash with ours, and a busy forwarded port could fail us.
-ROTATE_SSH_OPTS=("${SSH_NOMUX[@]}" -o RemoteCommand=none -o ClearAllForwardings=yes)
+# RemoteCommand would clash with ours, a busy forwarded port could fail us, and with
+# a forced TTY the key install would wait forever for the end of its input.
+ROTATE_SSH_OPTS=("${SSH_NOMUX[@]}" -o RemoteCommand=none -o RequestTTY=no -o ClearAllForwardings=yes)
 
 # Put the old key pair (set aside as $2) back at $1 and drop what is left of the
 # new pair $3, wherever the swap got to. Fails if there is no old private key.
@@ -613,11 +614,13 @@ identity_files() {
     ssh -G "$@" 2>/dev/null | awk 'tolower($1) == "identityfile" { sub(/^[^ ]+ /, ""); print }'
 }
 
-# Return success if one of the key paths on stdin, as used by alias $2, is file $1.
+# Return success if one of the key paths on stdin, as used by alias $2, is file $1
+# or its .pub, which an entry can name to pick that key from the agent.
 paths_include() {
     local path
     while IFS= read -r path; do
-        [[ "$(readlink -m -- "$(expand_ssh_path "$path" "${2:-}")")" == "$1" ]] && return 0
+        path=$(readlink -m -- "$(expand_ssh_path "$path" "${2:-}")")
+        [[ "$path" == "$1" || "$path" == "$1.pub" ]] && return 0
     done
     return 1
 }

@@ -202,6 +202,7 @@ test_rotate_connects_by_alias() {
     write_config <<< "Host prod
     IdentityFile ~/.ssh/k
     RemoteCommand uptime
+    RequestTTY force
 
 Host prod*
     HostName server1
@@ -308,6 +309,7 @@ Host other
     check "names the other entry" logged "- other"
     check "old key kept" old_key_kept
 }
+test_shared_path_pub() { shared_by_other_path '~/.ssh/k.pub'; }   # picks a key in the agent
 test_shared_path_env() { shared_by_other_path '${HOME}/.ssh/k'; }
 test_shared_path_home_token() { shared_by_other_path '%d/.ssh/k'; }
 test_shared_path_user_tilde() { shared_by_other_path '~me/.ssh/k'; }
