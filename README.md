@@ -490,3 +490,14 @@ ssh -v example.com     # verbose, for debugging
 - **Permission denied after setup** — verify the server allows public-key auth
   (`PubkeyAuthentication yes` in `sshd_config`) and that the remote
   `~/.ssh`/`authorized_keys` permissions are `700`/`600`.
+
+## Tests
+
+```bash
+tests/run.sh                        # every scenario on four OpenSSH versions
+tests/run.sh debian:sid-slim        # just one base image
+ONLY="rotate github" tests/run.sh   # just some scenarios
+```
+
+Needs Docker. Each scenario runs the script against a real `sshd` in its own
+throwaway container, so your own `~/.ssh` is never touched.

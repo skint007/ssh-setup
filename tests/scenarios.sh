@@ -1,0 +1,364 @@
+#!/bin/bash
+# Runs ONE scenario (see tests/run.sh), as root inside its own container.
+# "me" is the local user; srv@server1 and srv2@server2 are the remote accounts.
+# shellcheck disable=SC2016  # single-quoted snippets are expanded on the far side
+
+SCRIPT=/ssh-setup.sh
+LOG=/tmp/ssh-setup.log
+ME=/home/me/.ssh
+KEY=$ME/k                    # the key being rotated
+ORIG=/root/k.orig            # pristine copy of it
+failures=0
+
+# check "description" command...
+check() {
+    local desc="$1"; shift
+    if "$@"; then echo "ok    $desc"; else echo "FAIL  $desc"; failures=$((failures + 1)); fi
+}
+not() { ! "$@"; }
+
+as() { local u="$1"; shift; runuser -u "$u" -- env HOME="/home/$u" "$@"; }
+
+start_sshd() {
+    local opts=(-o PasswordAuthentication=no -o MaxStartups=100 -o MaxAuthTries=20 "$@")
+    # PerSourcePenalties (OpenSSH 9.8+) would throttle us; older versions reject it.
+    /usr/sbin/sshd "${opts[@]}" -o PerSourcePenalties=no 2>/dev/null || /usr/sbin/sshd "${opts[@]}"
+}
+
+new_key() { as me ssh-keygen -q -t "${2:-ed25519}" -N '' -C "${3:-$1 (created 2026-01-01)}" -f "$ME/$1"; }
+
+# Replace account $1's authorized_keys with stdin
+authorize() {
+    cat > "/home/$1/.ssh/authorized_keys"
+    chown "$1:" "/home/$1/.ssh/authorized_keys"; chmod 600 "/home/$1/.ssh/authorized_keys"
+}
+
+write_config() { cat > "$ME/config"; chown me: "$ME/config"; chmod 600 "$ME/config"; }
+
+rotate() { as me bash "$SCRIPT" --rotate --alias "$1" </dev/null >"$LOG" 2>&1; rc=$?; }
+
+succeeded() { [[ $rc == 0 ]]; }
+refused() { [[ $rc != 0 ]]; }
+old_key_kept() { cmp -s "$KEY" "$ORIG" && cmp -s "$KEY.pub" "$ORIG.pub"; }
+old_key_authorized() { grep -qF "$(cut -d' ' -f2 "$ORIG.pub")" /home/srv/.ssh/authorized_keys; }
+no_leftovers() { [[ -z "$(find "$ME" -name '*rotate*')" ]]; }
+logged() { grep -qF -- "$1" "$LOG"; }
+
+# Does key file $1 by itself log in? Ignores the config and any agent.
+key_works() {
+    as me ssh -F /dev/null -n -i "$1" -o IdentitiesOnly=yes -o IdentityAgent=none \
+        -o BatchMode=yes "${2:-srv}@server1" true 2>/dev/null
+}
+
+SERVER1='Host server1
+    HostName server1
+    User srv
+    Port 22
+    IdentityFile ~/.ssh/k
+    IdentitiesOnly yes'
+
+# --- rotation -----------------------------------------------------------------
+
+test_rotate() {
+    write_config <<< "$SERVER1"
+    rotate server1
+    check "succeeds" succeeded
+    check "key replaced" not old_key_kept
+    check "new key works" key_works "$KEY"
+    check "old key removed from server" not old_key_authorized
+    check "no leftover files" no_leftovers
+}
+
+test_rotate_no_trailing_newline() {
+    printf %s "$(cat "$ORIG.pub")" | authorize srv
+    write_config <<< "$SERVER1"
+    rotate server1
+    check "succeeds" succeeded
+    check "new key works" key_works "$KEY"
+    check "old key removed from server" not old_key_authorized
+}
+
+# The install reports success but the server never gets the key, so only the old
+# key (which the config also offers) can log in.
+test_rotate_install_lost() {
+    local swallow='case \"$SSH_ORIGINAL_COMMAND\" in *cat*) cat >/dev/null;; *) eval \"$SSH_ORIGINAL_COMMAND\";; esac'
+    printf 'command="%s" %s\n' "$swallow" "$(cat "$ORIG.pub")" | authorize srv
+    write_config <<< "$SERVER1"
+    rotate server1
+    check "refused" refused
+    check "old key kept" old_key_kept
+    check "old key still works" key_works "$KEY"
+    check "no leftover files" no_leftovers
+}
+
+# No old private key, so ssh-copy-id does the install; a "Host *" key logs in.
+test_rotate_ssh_copy_id_fallback() {
+    new_key star; authorize srv < "$ME/star.pub"; rm "$KEY"
+    write_config <<< "$SERVER1
+
+Host *
+    IdentityFile ~/.ssh/star"
+    rotate server1
+    check "succeeds" succeeded
+    check "new key itself works" key_works "$KEY"
+}
+
+test_rotate_old_key_in_agent() {
+    write_config <<< "$SERVER1"
+    as me ssh-agent bash -c "ssh-add -q ~/.ssh/k && bash $SCRIPT --rotate --alias server1" \
+        </dev/null >"$LOG" 2>&1; rc=$?
+    check "succeeds" succeeded
+    check "new key works" key_works "$KEY"
+}
+
+# Settings from the config must still apply while the key is being verified.
+test_rotate_through_proxyjump() {
+    new_key j; authorize srv2 < "$ME/j.pub"
+    write_config <<< "Host jump
+    HostName server2
+    User srv2
+    IdentityFile ~/.ssh/j
+
+$SERVER1
+    ProxyJump jump"
+    rotate server1
+    check "succeeds" succeeded
+    check "new key works" key_works "$KEY"
+}
+
+test_rotate_rsa_quiet_md5() {
+    new_key r rsa; authorize srv < "$ME/r.pub"; cp "$ME/r" /root/r.orig
+    write_config <<< "Host r
+    HostName server1
+    User srv
+    IdentityFile ~/.ssh/r
+
+Host *
+    LogLevel QUIET
+    FingerprintHash md5"
+    rotate r
+    check "succeeds" succeeded
+    check "key replaced" not cmp -s "$ME/r" /root/r.orig
+    check "new key works" key_works "$ME/r"
+}
+
+# The server drops the new key right after its first login, so it fails the
+# second check, once it has been moved into place.
+test_rotate_restores_old_key() {
+    cat > /home/srv/drop.sh <<'X'
+f=$HOME/.ssh/authorized_keys; grep -v rotated "$f" > "$f.n"; cat "$f.n" > "$f"; rm "$f.n"
+X
+    sed -i '1i if [ "$BASH_EXECUTION_STRING" = true ]; then sh ~/drop.sh; fi' /home/srv/.bashrc
+    write_config <<< "$SERVER1"
+    rotate server1
+    check "fails" refused
+    check "says so" logged "the old key is restored"
+    check "old key restored" old_key_kept
+    check "old key still works" key_works "$KEY"
+    check "no leftover files" no_leftovers
+}
+
+# The install command has to survive whatever the remote login shell is.
+rotate_with_login_shell() {
+    printf %s "$(cat "$ORIG.pub")" | authorize srv
+    usermod -s "$(command -v "$1")" srv
+    write_config <<< "$SERVER1"
+    rotate server1
+    check "succeeds" succeeded
+    check "new key works" key_works "$KEY"
+}
+test_rotate_login_shell_tcsh() { rotate_with_login_shell tcsh; }
+test_rotate_login_shell_fish() { rotate_with_login_shell fish; }
+
+test_check_age_rotates_batch() {
+    new_key k2; authorize srv2 < "$ME/k2.pub"
+    write_config <<< "$SERVER1
+
+Host server2
+    User srv2
+    IdentityFile ~/.ssh/k2"
+    printf yy | as me bash "$SCRIPT" --check-age >"$LOG" 2>&1
+    check "first key replaced" not old_key_kept
+    check "first key works" key_works "$KEY"
+    check "second key replaced" grep -q '(rotated' "$ME/k2.pub"
+    check "second key works" key_works "$ME/k2" srv2
+}
+
+# --- keys shared between entries ----------------------------------------------
+
+test_shared_with_other_host() {
+    write_config <<< "$SERVER1
+
+Host other
+    HostName server2
+    User srv2
+    IdentityFile /home/me/.ssh/../.ssh/k"
+    rotate server1
+    check "refused" refused
+    check "names the other entry" logged "- other"
+    check "old key kept" old_key_kept
+}
+
+shared_by_catchall() {
+    write_config <<< "$SERVER1
+
+Host *
+    $1"
+    rotate server1
+    check "refused" refused
+    check "says why" logged "also used by other SSH config entries"
+    check "old key kept" old_key_kept
+}
+test_shared_by_catchall() { shared_by_catchall 'IdentityFile ~/.ssh/k'; }
+test_shared_by_catchall_quoted() { shared_by_catchall 'IdentityFile="~/.ssh/k"'; }
+test_shared_by_catchall_equals() { shared_by_catchall 'identityfile = ~/.ssh/k'; }
+
+test_shared_through_include() {
+    as me mkdir "$ME/conf.d"
+    printf 'Host inc\n  HostName server2\n  User srv2\n  IdentityFile ~/.ssh/k\n' > "$ME/conf.d/a.conf"
+    chown me: "$ME/conf.d/a.conf"
+    write_config <<< "Include conf.d/*.conf
+$SERVER1"
+    rotate server1
+    check "refused" refused
+    check "names the included entry" logged "- inc"
+    check "old key kept" old_key_kept
+}
+
+test_shared_unreadable_include() {
+    echo "Host z" > "$ME/z"; chmod 000 "$ME/z"
+    write_config <<< "$SERVER1
+Include z"
+    rotate server1
+    check "refused" refused
+    check "says why" logged "Could not read all of your SSH config"
+    check "old key kept" old_key_kept
+}
+
+# Without a HostName, each alias on the line is a different server.
+test_shared_by_grouped_hosts() {
+    write_config <<< "Host server1 server2
+    User srv
+    IdentityFile ~/.ssh/k"
+    rotate server1
+    check "refused" refused
+    check "names the other host" logged "- server2"
+    check "old key kept" old_key_kept
+}
+
+test_aliases_of_same_account() {
+    write_config <<< "Host server1 s1
+    HostName server1
+    User srv
+    IdentityFile ~/.ssh/k
+
+Host s1b
+    HostName server1
+    User srv
+    IdentityFile ~/.ssh/k"
+    rotate s1
+    check "succeeds" succeeded
+    check "new key works" key_works "$KEY"
+}
+
+# --- GitHub, with a stand-in for github.com and gh -----------------------------
+
+# $1: shell code for "gh ssh-key add", with the key file in $3
+fake_github() {
+    local keys=/home/git/.ssh/authorized_keys
+    echo "127.0.0.1 github.com" >> /etc/hosts
+    # Like GitHub: greets a bare login, rejects any command, always exits 1
+    cat > /usr/local/bin/github-shell <<'X'
+#!/bin/bash
+if [ -n "$SSH_ORIGINAL_COMMAND" ]; then echo "Invalid command: '$SSH_ORIGINAL_COMMAND'" >&2; exit 1; fi
+echo "Hi me! You've successfully authenticated, but GitHub does not provide shell access." >&2
+exit 1
+X
+    cat > /usr/local/bin/gh <<X
+#!/bin/bash
+case "\$1 \$2" in
+    "ssh-key add")    $1 ;;
+    "ssh-key delete") echo "\$3" > /tmp/deleted ;;
+    "api --paginate") printf '77\t%s\n' '$(cut -d' ' -f1,2 "$ORIG.pub")' ;;
+esac
+X
+    chmod 755 /usr/local/bin/github-shell /usr/local/bin/gh
+    install -d -o git -g git /home/git/.ssh; chmod 755 /home/git
+    printf 'command="/usr/local/bin/github-shell" %s\n' "$(cat "$ORIG.pub")" > "$keys"
+    chmod 666 "$keys"            # the fake gh runs as "me"
+    pkill -x sshd; sleep 0.3; start_sshd -o StrictModes=no
+    as me sh -c 'ssh-keyscan github.com 2>/dev/null >> ~/.ssh/known_hosts'
+    write_config <<< "Host github.com
+    HostName github.com
+    User git
+    IdentityFile ~/.ssh/k"
+}
+
+test_github() {
+    fake_github 'printf "command=\"/usr/local/bin/github-shell\" %s\n" "$(cat "$3")" >> /home/git/.ssh/authorized_keys'
+    rotate github.com
+    check "succeeds" succeeded
+    check "key replaced" not old_key_kept
+    check "old key deleted by id" grep -qx 77 /tmp/deleted
+}
+
+test_github_key_not_added() {
+    fake_github ':'
+    rotate github.com
+    check "refused" refused
+    check "old key kept" old_key_kept
+    check "nothing deleted on GitHub" not test -e /tmp/deleted
+}
+
+# --- setup and bootstrap --------------------------------------------------------
+
+# A "Host *" key already logs in; the freshly generated key must still be installed.
+test_setup_with_catchall_key() {
+    write_config <<< "Host *
+    IdentityFile ~/.ssh/k"
+    printf nnnn | as me bash "$SCRIPT" --host server1 --user srv >"$LOG" 2>&1; rc=$?
+    check "succeeds" succeeded
+    check "new key itself works" key_works "$ME/id_ed25519_server1"
+    check "existing key still works" key_works "$KEY"
+}
+
+test_append_key_creates_file() {
+    local APPEND_KEY_CMD
+    eval "$(grep '^APPEND_KEY_CMD=' "$SCRIPT")"
+    rm -rf /home/srv2/.ssh
+    as srv2 sh -c "$APPEND_KEY_CMD" < "$ORIG.pub"
+    as srv2 sh -c "$APPEND_KEY_CMD" < "$ORIG.pub"
+    check "two clean lines" cmp /home/srv2/.ssh/authorized_keys <(cat "$ORIG.pub" "$ORIG.pub")
+    check "mode 600" test "$(stat -c %a /home/srv2/.ssh/authorized_keys)" = 600
+}
+
+test_bootstrap_append_no_trailing_newline() {
+    local REMOTE_ADD_KEY_SH reply
+    eval "$(sed -n "/^read -r -d '' REMOTE_ADD_KEY_SH/,/^REMOTE_ADD_EOF/p" "$SCRIPT")"
+    printf %s "$(cat "$ORIG.pub")" | authorize srv
+    new_key b
+    reply=$(as srv sh -c "$REMOTE_ADD_KEY_SH" < "$ME/b.pub")
+    check "reports ADDED" test "$reply" = ADDED
+    check "added key works" key_works "$ME/b"
+    check "existing key still works" key_works "$KEY"
+}
+
+# --- run it ---------------------------------------------------------------------
+
+declare -F "test_$1" >/dev/null || { echo "No such scenario: $1"; exit 2; }
+ssh -V
+echo "127.0.0.1 server1 server2" >> /etc/hosts
+start_sshd
+for u in me srv srv2; do install -d -m700 -o "$u" -g "$u" "/home/$u/.ssh"; done
+new_key k
+cp "$KEY" "$ORIG"; cp "$KEY.pub" "$ORIG.pub"
+authorize srv < "$ORIG.pub"; authorize srv2 < "$ORIG.pub"
+as me sh -c 'ssh-keyscan server1 server2 2>/dev/null > ~/.ssh/known_hosts'
+
+"test_$1"
+
+if (( failures )); then
+    echo "--- ssh-setup output"
+    tail -n 40 "$LOG" 2>/dev/null
+    exit 1
+fi
