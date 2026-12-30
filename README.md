@@ -239,7 +239,8 @@ Rotate 'homeserver' now? (y/N):
 Answering `y` runs the normal [rotation flow](#rotating-a-key) for that entry —
 including the [GitHub path](#rotating-a-github-key) when the entry points at
 `github.com`. A rotation that fails (e.g. the host is unreachable) is reported
-and the batch continues on to the remaining keys. Keys made before this feature
+and the batch continues on to the remaining keys; the exit status is then
+non-zero. Keys made before this feature
 existed (no date tag in the comment) fall back to the private key file's
 modification time, which is accurate for any key this script generated or
 rotated. Glob entries (`Host *.example.com`) are skipped.

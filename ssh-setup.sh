@@ -26,6 +26,22 @@ SSH_NOMUX=(-o ControlPath=none)
 # (fish, csh, ...) doesn't matter.
 APPEND_KEY_CMD="exec sh -c 'umask 077; f=\"\$HOME/.ssh/authorized_keys\"; mkdir -p \"\$HOME/.ssh\" && chmod 700 \"\$HOME/.ssh\" && { [ -z \"\$(tail -c 1 \"\$f\" 2>/dev/null)\" ] || echo >> \"\$f\"; } && cat >> \"\$f\" && chmod 600 \"\$f\"'"
 
+# Print the remote command that removes the key with base64 blob $1 from
+# authorized_keys. Same rules: one line, run through sh. Its last line of output
+# is REMOVED, ABSENT (key not listed), NOFILE, ONLYKEY (refused: nothing would be
+# left) or FAILED (file left as it was).
+remove_key_cmd() {
+    printf '%s' "exec sh -c 'f=\"\$HOME/.ssh/authorized_keys\"; " \
+        "if [ ! -f \"\$f\" ]; then echo NOFILE; exit; fi; " \
+        "grep -qF \"$1\" \"\$f\" || { echo ABSENT; exit; }; " \
+        "{ rm -f \"\$f.tmp\" && touch \"\$f.tmp\"; } || { echo FAILED; exit; }; " \
+        "grep -vF \"$1\" \"\$f\" > \"\$f.tmp\"; " \
+        "if [ \$? -gt 1 ]; then rm -f \"\$f.tmp\"; echo FAILED; " \
+        "elif [ ! -s \"\$f.tmp\" ]; then rm -f \"\$f.tmp\"; echo ONLYKEY; " \
+        "elif mv \"\$f.tmp\" \"\$f\" && chmod 600 \"\$f\"; then echo REMOVED; " \
+        "else echo FAILED; fi'"
+}
+
 # Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -199,7 +215,7 @@ strip_date_tag() {
 # offer to rotate each one older than MAX_AGE_DAYS.
 do_check_age() {
     local now alias file key epoch age status color stamp entries hostw
-    local due=()
+    local due=() failed=()
 
     if [[ ! -f "$SSH_CONFIG" ]]; then
         print_error "No SSH config found at $SSH_CONFIG."
@@ -284,10 +300,17 @@ do_check_age() {
             # Feed do_rotate its stdin from /dev/null so nothing inside it
             # (notably ssh-copy-id, which reads the terminal) can swallow the
             # remaining "Rotate?" answers and strand the rest of the batch.
-            do_rotate "$alias" </dev/null || print_error "Rotation of '$alias' failed; continuing with the rest."
+            if ! do_rotate "$alias" </dev/null; then
+                print_error "Rotation of '$alias' failed; continuing with the rest."
+                failed+=("$alias")
+            fi
             echo
         fi
     done
+    if (( ${#failed[@]} > 0 )); then
+        print_error "${#failed[@]} rotation(s) failed: ${failed[*]}"
+        return 1
+    fi
     return 0
 }
 
@@ -698,7 +721,7 @@ other_key_users() {
 # a failed rotation can never lock you out.
 do_rotate() {
     local target hostname user port old_key old_pub old_blob old_type old_comment line
-    local key_type bits new_key new_comment installed old_deleted remote_rm
+    local key_type bits new_key new_comment installed old_deleted result
     local provider="ssh" old_id old_removed=false backup_key shared
 
     # Per-rotation flag, reset here so a --check-age batch can't carry a stale
@@ -922,9 +945,10 @@ do_rotate() {
         fi
     elif [[ -n "$old_blob" ]]; then
         print_info "Removing the old key from the server's authorized_keys..."
-        remote_rm="f=\$HOME/.ssh/authorized_keys; if [ -f \"\$f\" ]; then grep -vF '$old_blob' \"\$f\" > \"\$f.tmp\" 2>/dev/null || true; if [ -s \"\$f.tmp\" ]; then mv \"\$f.tmp\" \"\$f\"; chmod 600 \"\$f\"; else rm -f \"\$f.tmp\"; fi; fi"
-        if ssh "${ROTATE_SSH_OPTS[@]}" -n -i "$old_key" -p "$port" -o IdentitiesOnly=yes -o BatchMode=yes \
-                "$user@$target" "$remote_rm"; then
+        result=$(ssh "${ROTATE_SSH_OPTS[@]}" -n -i "$old_key" -p "$port" -o IdentitiesOnly=yes \
+                -o BatchMode=yes "$user@$target" "$(remove_key_cmd "$old_blob")") || result=""
+        # Last line only: the account's shell startup files may print things too
+        if [[ "${result##*$'\n'}" == @(REMOVED|ABSENT) ]]; then
             old_removed=true
             print_success "Old key removed from the server."
         else
@@ -994,7 +1018,8 @@ do_remove_key() {
         blob=$(awk '{print $2}' "$pub")
         desc="$pub"
     fi
-    if [[ -z "$blob" ]]; then
+    # It goes into a remote command, so accept nothing but base64
+    if ! [[ "$blob" =~ ^[A-Za-z0-9+/]+=*$ ]]; then
         print_error "Could not read a key blob to remove from ${desc}."
         return 1
     fi
@@ -1010,25 +1035,21 @@ do_remove_key() {
 
     # -n keeps ssh off our stdin (safe if ever called in a loop); no BatchMode,
     # so a passphrase/password prompt can still appear for the auth key.
-    # REMOVED / ABSENT / ONLYKEY / NOFILE are reported back for an honest result.
-    local remote_rm="f=\$HOME/.ssh/authorized_keys
-if [ ! -f \"\$f\" ]; then echo NOFILE; exit 0; fi
-if ! grep -qF '$blob' \"\$f\"; then echo ABSENT; exit 0; fi
-grep -vF '$blob' \"\$f\" > \"\$f.tmp\" 2>/dev/null || true
-if [ -s \"\$f.tmp\" ]; then mv \"\$f.tmp\" \"\$f\"; chmod 600 \"\$f\"; echo REMOVED; else rm -f \"\$f.tmp\"; echo ONLYKEY; fi"
-
     if ! result=$(ssh "${SSH_NOMUX[@]}" -n "${ssh_auth[@]}" -p "$port" \
-            -o ConnectTimeout=10 "$user@$hostname" "$remote_rm"); then
+            -o ConnectTimeout=10 "$user@$hostname" "$(remove_key_cmd "$blob")"); then
         print_error "Could not connect to $user@$hostname:$port to remove the key."
         return 1
     fi
 
-    case "$result" in
+    # Last line only: the account's shell startup files may print things too
+    case "${result##*$'\n'}" in
         REMOVED) print_success "Key removed from $user@$hostname." ;;
         ABSENT)  print_info "That key isn't in authorized_keys on $user@$hostname — nothing to do." ;;
         NOFILE)  print_info "No authorized_keys file on $user@$hostname — nothing to do." ;;
         ONLYKEY) print_warning "That key is the ONLY authorized key on $user@$hostname — refused (removing it would lock you out)."
                  print_warning "Add another key first, or remove it by hand if you're sure."
+                 return 1 ;;
+        FAILED)  print_error "Could not update authorized_keys on $user@$hostname (disk full, or no write access?)."
                  return 1 ;;
         *)       print_warning "Unexpected response from $user@$hostname: ${result:-<empty>}"; return 1 ;;
     esac
