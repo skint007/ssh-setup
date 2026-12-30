@@ -1860,8 +1860,10 @@ copy_key_manual() {
 
 # Try ssh-copy-id first, fall back to the manual method if it is missing or fails.
 # Each command is the condition of an if, so set -e does not abort before we react.
+# -f skips ssh-copy-id's "already installed?" login: the key is brand new, and any
+# other key in the config could satisfy that login and get the install skipped.
 if command -v ssh-copy-id >/dev/null 2>&1; then
-    if ssh-copy-id "${SSH_NOMUX[@]}" -i "$KEY_FILE.pub" -p "$PORT" "$REMOTE_USER@$HOST"; then
+    if ssh-copy-id -f "${SSH_NOMUX[@]}" -i "$KEY_FILE.pub" -p "$PORT" "$REMOTE_USER@$HOST"; then
         print_success "Public key copied successfully using ssh-copy-id"
     else
         print_warning "ssh-copy-id failed, trying manual method..."
