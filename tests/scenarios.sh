@@ -158,6 +158,62 @@ X
     check "no leftover files" no_leftovers
 }
 
+# The server says yes to the new key, then rejects its signature; ssh moves on to
+# another key, a PEM one without a .pub, which it uses without asking first.
+test_rotate_signature_rejected() {
+    as me ssh-keygen -q -t rsa -b 2048 -m PEM -N '' -f "$ME/star"
+    install -d /etc/keys; cat "$ORIG.pub" "$ME/star.pub" > /etc/keys/srv; rm "$ME/star.pub"
+    cat > /usr/local/bin/flaky-keys <<'X'
+#!/bin/bash
+grep -qF "$1" /etc/keys/srv && exit
+echo x >> /tmp/lookups; (( $(wc -l < /tmp/lookups) % 2 )) && echo "ssh-ed25519 $1"
+X
+    chmod 755 /usr/local/bin/flaky-keys
+    pkill -x sshd; sleep 0.3
+    start_sshd -o AuthorizedKeysFile=/etc/keys/%u -o AuthorizedKeysCommandUser=root \
+        -o "AuthorizedKeysCommand=/usr/local/bin/flaky-keys %k"
+    write_config <<< "Host *
+    IdentityFile ~/.ssh/star
+
+$SERVER1"
+    rotate server1
+    check "server was asked about the new key" test -s /tmp/lookups
+    check "refused" refused
+    check "old key kept" old_key_kept
+}
+
+# Killed while the new key, already in place, is being checked again.
+test_rotate_interrupted() {
+    sed -i '1i if [ "$BASH_EXECUTION_STRING" = true ]; then [ -e ~/again ] \&\& { touch /tmp/pending; sleep 3; }; touch ~/again; fi' /home/srv/.bashrc
+    write_config <<< "$SERVER1"
+    as me bash "$SCRIPT" --rotate --alias server1 </dev/null >"$LOG" 2>&1 &
+    local job=$!
+    for _ in {1..100}; do [[ -e /tmp/pending ]] && break; sleep 0.1; done
+    pkill -TERM -u me -f -- '^bash /ssh-setup.sh --rotate'
+    wait "$job"; rc=$?
+    check "fails" refused
+    check "old key restored" old_key_kept
+    check "old key still works" key_works "$KEY"
+    check "no leftover files" no_leftovers
+}
+
+# Settings for the alias apply, not those of an entry for its HostName.
+test_rotate_connects_by_alias() {
+    write_config <<< "Host prod
+    IdentityFile ~/.ssh/k
+    RemoteCommand uptime
+
+Host prod*
+    HostName server1
+    User srv
+
+Host server1
+    ProxyCommand false"
+    rotate prod
+    check "succeeds" succeeded
+    check "new key works" key_works "$KEY"
+}
+
 # "me" may replace the private key but not the root-owned .pub beside it.
 test_rotate_pub_not_replaceable() {
     install -d -m1777 /keys; cp "$ORIG" "$ORIG.pub" /keys/; mv /keys/k.orig /keys/k; mv /keys/k.orig.pub /keys/k.pub
@@ -274,6 +330,26 @@ test_shared_default_key() {
     check "names the other entry" logged "- other"
     check "old key kept" old_key_kept
 }
+test_shared_default_key_by_pattern() {
+    default_key_config "    IdentityFile ~/.ssh/something_else
+
+Host web*
+    User srv2"
+    rotate server1
+    check "refused" refused
+    check "names the pattern" logged "- web*"
+    check "old key kept" old_key_kept
+}
+# General settings under "Host *" don't make the default key shared.
+test_default_key_with_plain_catchall() {
+    default_key_config "    IdentityFile ~/.ssh/something_else
+
+Host *
+    ConnectTimeout 15"
+    rotate server1
+    check "succeeds" succeeded
+    check "new key works" key_works "$KEY"
+}
 test_default_key_not_shared() {
     default_key_config "    IdentityFile ~/.ssh/something_else"
     rotate server1
@@ -302,6 +378,17 @@ $SERVER1"
     rotate server1
     check "refused" refused
     check "names the included entry" logged "- inc"
+    check "old key kept" old_key_kept
+}
+
+test_shared_in_system_config() {
+    mkdir -p /etc/ssh/extra.d
+    printf 'Host sys\n  HostName server2\n  User srv2\n  IdentityFile %%d/.ssh/k\n' > /etc/ssh/extra.d/a.conf
+    sed -i '1i Include extra.d/*.conf' /etc/ssh/ssh_config
+    write_config <<< "$SERVER1"
+    rotate server1
+    check "refused" refused
+    check "names the system entry" logged "- sys"
     check "old key kept" old_key_kept
 }
 

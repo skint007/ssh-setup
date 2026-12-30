@@ -478,20 +478,34 @@ gh_preflight() {
     return 0
 }
 
+# Rotation connects by config alias, so what it installs and verifies is what
+# "ssh <alias>" will use. Switch off the interactive extras an entry may carry: a
+# RemoteCommand would clash with ours, and a busy forwarded port could fail us.
+ROTATE_SSH_OPTS=("${SSH_NOMUX[@]}" -o RemoteCommand=none -o ClearAllForwardings=yes)
+
+# Put the old key pair (set aside as $2) back at $1 and drop what is left of the
+# new pair $3, wherever the swap got to. Fails if there is no old private key.
+undo_key_swap() {
+    [[ -f "$2" ]] || return 1
+    mv -f "$2" "$1"
+    if [[ -f "$2.pub" ]]; then mv -f "$2.pub" "$1.pub"; fi
+    rm -f "$3" "$3.pub"
+}
+
 # Return success only if private key $1 ITSELF logs in to $2 (user@host) on port
-# $3. A zero exit from "ssh -i key" doesn't prove that: IdentityFile is
+# $3 of provider $4 ("ssh" or "github"). A zero exit from "ssh -i key" doesn't prove that: IdentityFile is
 # cumulative, so ssh also offers every key the config lists for the host (the one
 # being rotated out, or a "Host *" key) and IdentitiesOnly doesn't stop it. So
 # read from ssh's debug output which key the server accepted. The user's config
 # stays in effect, since proxies and host-key settings may be needed to connect.
 # IdentityAgent=none because agent-held keys are offered ahead of -i.
 key_authenticates() {
-    local key="$1" dest="$2" port="$3" fp out rc=0 github=false
+    local key="$1" dest="$2" port="$3" provider="$4" fp out rc=0
     local remote_cmd=(true)
 
     # GitHub answers any command with an error; only a bare login gets the
     # greeting we look for below.
-    if is_github_host "${dest#*@}"; then github=true; remote_cmd=(); fi
+    [[ "$provider" == github ]] && remote_cmd=()
 
     fp=$(ssh-keygen -l -E sha256 -f "$key.pub" 2>/dev/null | awk '{print $2}') || return 1
     [[ "$fp" == SHA256:* ]] || return 1
@@ -499,23 +513,26 @@ key_authenticates() {
     # -n: don't let ssh consume our stdin — a --check-age batch reads its
     # "Rotate?" answers from the same terminal after this call returns.
     # -vv: OpenSSH before 8.0 only prints the accepted fingerprint at that level.
-    out=$(ssh "${SSH_NOMUX[@]}" -vv -n -T -i "$key" -p "$port" -o IdentitiesOnly=yes \
+    out=$(ssh "${ROTATE_SSH_OPTS[@]}" -vv -n -T -i "$key" -p "$port" -o IdentitiesOnly=yes \
             -o IdentityAgent=none -o PreferredAuthentications=publickey \
             -o FingerprintHash=sha256 -o BatchMode=yes -o ConnectTimeout=10 \
             "$dest" ${remote_cmd[@]+"${remote_cmd[@]}"} 2>&1) || rc=$?
 
     # GitHub closes the session with exit status 1 even on success, so key off
     # its "successfully authenticated" banner instead of the exit code.
-    if [[ "$github" == true ]]; then
+    if [[ "$provider" == github ]]; then
         grep -qi "successfully authenticated" <<< "$out" || return 1
     else
         (( rc == 0 )) || return 1
     fi
 
-    # The last key accepted is the one that logged in (a ProxyJump hop inherits
-    # -vv, but reports its own key earlier).
+    # The last key ssh tried is the one that logged in, so it must be ours and have
+    # been accepted. A key can be accepted and then have its signature rejected, and
+    # a key without a .pub is used straight away, with no "accepts" line. (A
+    # ProxyJump hop inherits -vv, but reports its own keys earlier.)
     awk -v fp="$fp" '
         { sub(/\r$/, "") }   # ssh ends its debug lines with CRLF
+        /Offering public key:|Trying private key:/ { ours = 0 }
         /Server accepts key:|input_userauth_pk_ok:/ && /SHA256:/ {
             ours = 0
             for (i = 1; i <= NF; i++) if ($i == fp) ours = 1
@@ -574,16 +591,17 @@ expand_ssh_path() {
     printf '%s\n' "$out$path"
 }
 
-# Print ssh config file $1 and, recursively, every file it Includes.
+# Print ssh config file $1 and, recursively, every file it Includes. Relative
+# Includes are looked up in $2.
 config_files() {
-    local file="$1" depth="${2:-0}" pattern
+    local file="$1" base="$2" depth="${3:-0}" pattern
     [[ -f "$file" ]] && (( depth < 16 )) || return 0
     printf '%s\n' "$file"
     while IFS= read -r pattern; do
         pattern=$(expand_ssh_path "$pattern")
-        [[ "$pattern" == /* ]] || pattern="$SSH_DIR/$pattern"
+        [[ "$pattern" == /* ]] || pattern="$base/$pattern"
         while IFS= read -r file; do
-            config_files "$file" $((depth + 1))
+            config_files "$file" "$base" $((depth + 1))
         done < <(compgen -G "$pattern")
     done < <(awk "$AWK_SSH_ARGS"'
         ssh_keyword($0) == "include" { n = ssh_args($0, a); for (i = 1; i <= n; i++) print a[i] }
@@ -620,18 +638,21 @@ ssh_destination() {
 # would lose access. Patterns and Match blocks can cover any host, so they always
 # count; further aliases for the same account on the same server don't.
 other_key_users() {
-    local target="$1" key target_dest file name path alias default_key=false
+    local target="$1" key target_dest file name path alias probe implicit default_key=false
     key=$(readlink -m -- "$2")
     target_dest=$(ssh_destination "$target") || target_dest=""
     # Entries that name no key at all use ssh's defaults (~/.ssh/id_ed25519, ...).
     paths_include "$key" < <(identity_files -F /dev/null localhost) && default_key=true
 
     # One "entry<TAB>path" line per IdentityFile, with an empty path for a Host
-    # block that has none.
+    # block that has none. Skip the latter in system files: those are stock
+    # helpers (systemd ships "Host machine/*" and more), not logins of the user's.
     while IFS= read -r file; do
-        awk "$AWK_SSH_ARGS"'
+        implicit=1
+        [[ "$file" == /etc/* ]] && implicit=0
+        awk -v implicit="$implicit" "$AWK_SSH_ARGS"'
             function end_block(   i) {
-                if (is_host && !found) for (i = 1; i <= n; i++) print names[i] "\t"
+                if (implicit && is_host && !found) for (i = 1; i <= n; i++) print names[i] "\t"
                 is_host = found = n = 0
             }
             BEGIN { n = 1; names[1] = "* (settings outside any Host block)" }
@@ -648,15 +669,18 @@ other_key_users() {
             }
             END { end_block() }
         ' "$file"
-    done < <(config_files "$SSH_CONFIG") | while IFS=$'\t' read -r name path; do
+    done < <(config_files "$SSH_CONFIG" "$SSH_DIR"; config_files /etc/ssh/ssh_config /etc/ssh) | while IFS=$'\t' read -r name path; do
         [[ "$name" == "$target" ]] && continue
         alias="$name"
         [[ "$name" == *[*?\ ]* ]] && alias=""
         if [[ -n "$path" ]]; then
             paths_include "$key" "$alias" <<< "$path" || continue
         else
-            [[ "$default_key" == true && -n "$alias" ]] || continue
-            paths_include "$key" "$alias" < <(identity_files "$alias") || continue
+            # A bare "Host *" is general settings and names no server. For any other
+            # pattern, look up a made-up host that matches it.
+            [[ "$default_key" == true && "$name" != "*" ]] || continue
+            probe="${name//[*?]/x}"
+            paths_include "$key" "$probe" < <(identity_files "$probe") || continue
         fi
         if [[ -n "$alias" && -n "$target_dest" \
                 && "$(ssh_destination "$alias")" == "$target_dest" ]]; then
@@ -800,17 +824,17 @@ do_rotate() {
     else
         # Install the new public key, preferring the old key for non-interactive auth
         print_info "Installing new public key on $user@$hostname:$port..."
-        if [[ -f "$old_key" ]] && ssh "${SSH_NOMUX[@]}" -i "$old_key" -p "$port" \
-                -o IdentitiesOnly=yes -o BatchMode=yes "$user@$hostname" \
+        if [[ -f "$old_key" ]] && ssh "${ROTATE_SSH_OPTS[@]}" -i "$old_key" -p "$port" \
+                -o IdentitiesOnly=yes -o BatchMode=yes "$user@$target" \
                 "$APPEND_KEY_CMD" \
                 < "$new_key.pub"; then
             installed=true
         # -f skips ssh-copy-id's "already installed?" login, which any other key in
         # the config can satisfy — it would then skip the install and report success.
         elif command -v ssh-copy-id >/dev/null 2>&1 && \
-                ssh-copy-id -f "${SSH_NOMUX[@]}" -i "$new_key.pub" -p "$port" "$user@$hostname"; then
+                ssh-copy-id -f "${ROTATE_SSH_OPTS[@]}" -i "$new_key.pub" -p "$port" "$user@$target"; then
             installed=true
-        elif ssh "${SSH_NOMUX[@]}" -p "$port" "$user@$hostname" \
+        elif ssh "${ROTATE_SSH_OPTS[@]}" -p "$port" "$user@$target" \
                 "$APPEND_KEY_CMD" \
                 < "$new_key.pub"; then
             installed=true
@@ -825,7 +849,7 @@ do_rotate() {
 
     # Verify the new key BEFORE removing the old one, so a failure can't lock us out
     print_info "Verifying the new key works..."
-    if ! key_authenticates "$new_key" "$user@$hostname" "$port"; then
+    if ! key_authenticates "$new_key" "$user@$target" "$port" "$provider"; then
         print_error "The new key did not authenticate. Aborting rotation; the old key is untouched."
         print_info "(Logging in with some other key from your SSH config or agent doesn't count.)"
         print_warning "An unused public key may have been added to the ${provider/ssh/server}; remove it manually if desired."
@@ -841,18 +865,21 @@ do_rotate() {
     # it back would no longer be safe.
     old_deleted=false
     backup_key="$old_key.pre-rotate.$$"
+    # If we are killed in between (Ctrl-C, a dropped terminal), put the old key back.
+    trap 'undo_key_swap "$old_key" "$backup_key" "$new_key"; exit 129' HUP
+    trap 'undo_key_swap "$old_key" "$backup_key" "$new_key"; exit 130' INT
+    trap 'undo_key_swap "$old_key" "$backup_key" "$new_key"; exit 143' TERM
     if [[ -f "$old_key" ]] && ! mv "$old_key" "$backup_key"; then
+        trap - HUP INT TERM
         print_error "Could not set the old key aside. Aborting rotation; the old key is untouched."
         rm -f "$new_key" "$new_key.pub"
         return 1
     fi
     if { [[ -f "$old_pub" ]] && ! mv "$old_pub" "$backup_key.pub"; } \
             || ! mv "$new_key" "$old_key" || ! mv "$new_key.pub" "$old_pub" \
-            || ! key_authenticates "$old_key" "$user@$hostname" "$port"; then
-        if [[ -f "$backup_key" ]]; then
-            mv -f "$backup_key" "$old_key"
-            if [[ -f "$backup_key.pub" ]]; then mv -f "$backup_key.pub" "$old_pub"; fi
-            rm -f "$new_key" "$new_key.pub"
+            || ! key_authenticates "$old_key" "$user@$target" "$port" "$provider"; then
+        trap - HUP INT TERM
+        if undo_key_swap "$old_key" "$backup_key" "$new_key"; then
             print_error "The new key could not be put in place, or stopped working there. Rotation undone; the old key is restored."
             print_warning "The new public key is still on the ${provider/ssh/server}; remove it manually if desired."
         else
@@ -861,6 +888,7 @@ do_rotate() {
         fi
         return 1
     fi
+    trap - HUP INT TERM
     if [[ -f "$backup_key" ]]; then
         rm -f "$backup_key"
         old_deleted=true
@@ -892,8 +920,8 @@ do_rotate() {
     elif [[ -n "$old_blob" ]]; then
         print_info "Removing the old key from the server's authorized_keys..."
         remote_rm="f=\$HOME/.ssh/authorized_keys; if [ -f \"\$f\" ]; then grep -vF '$old_blob' \"\$f\" > \"\$f.tmp\" 2>/dev/null || true; if [ -s \"\$f.tmp\" ]; then mv \"\$f.tmp\" \"\$f\"; chmod 600 \"\$f\"; else rm -f \"\$f.tmp\"; fi; fi"
-        if ssh "${SSH_NOMUX[@]}" -n -i "$old_key" -p "$port" -o IdentitiesOnly=yes -o BatchMode=yes \
-                "$user@$hostname" "$remote_rm"; then
+        if ssh "${ROTATE_SSH_OPTS[@]}" -n -i "$old_key" -p "$port" -o IdentitiesOnly=yes -o BatchMode=yes \
+                "$user@$target" "$remote_rm"; then
             old_removed=true
             print_success "Old key removed from the server."
         else
