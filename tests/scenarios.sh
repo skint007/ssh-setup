@@ -250,6 +250,8 @@ rotate_with_login_shell() {
     rotate server1
     check "succeeds" succeeded
     check "new key works" key_works "$KEY"
+    check "old key removed from server" not old_key_authorized
+    check "says so" logged "Old key removed from the server"
 }
 test_rotate_login_shell_tcsh() { rotate_with_login_shell tcsh; }
 test_rotate_login_shell_fish() { rotate_with_login_shell fish; }
@@ -267,6 +269,53 @@ Host server2
     check "second key replaced" grep -q '(rotated' "$ME/k2.pub"
     check "second key works" key_works "$ME/k2" srv2
 }
+
+# The first rotation fails (the server discards the new key); the second must still
+# run, and the exit code must report the failure.
+test_check_age_reports_failure() {
+    printf 'command="cat >/dev/null" %s\n' "$(cat "$ORIG.pub")" | authorize srv
+    new_key k2; authorize srv2 < "$ME/k2.pub"
+    write_config <<< "$SERVER1
+
+Host server2
+    User srv2
+    IdentityFile ~/.ssh/k2"
+    printf yy | as me bash "$SCRIPT" --check-age >"$LOG" 2>&1; rc=$?
+    check "exits non-zero" refused
+    check "names the failed key" logged "Rotation of 'server1' failed"
+    check "first key kept" old_key_kept
+    check "second key replaced" grep -q '(rotated' "$ME/k2.pub"
+    check "second key works" key_works "$ME/k2" srv2
+}
+
+# --- removing a key -------------------------------------------------------------
+
+remove_key_with_login_shell() {
+    new_key extra; cat "$ORIG.pub" "$ME/extra.pub" | authorize srv
+    usermod -s "$(command -v "$1")" srv
+    write_config <<< "$SERVER1"
+    as me bash "$SCRIPT" --remove-key --alias server1 --pubkey "$ME/extra.pub" </dev/null >"$LOG" 2>&1; rc=$?
+    check "succeeds" succeeded
+    check "only that key removed" cmp /home/srv/.ssh/authorized_keys "$ORIG.pub"
+    as me bash "$SCRIPT" --remove-key --alias server1 --pubkey "$KEY.pub" </dev/null >"$LOG" 2>&1; rc=$?
+    check "refuses to remove the last key" refused
+    check "says why" logged "ONLY authorized key"
+    check "last key still works" key_works "$KEY"
+}
+# With bash as sh (Arch, Fedora), a failed redirect looks like "no lines left".
+test_remove_key_read_only_dir() {
+    ln -sf bash /bin/sh
+    new_key extra; cat "$ORIG.pub" "$ME/extra.pub" | authorize srv
+    cp /home/srv/.ssh/authorized_keys /root/before; chmod 500 /home/srv/.ssh
+    write_config <<< "$SERVER1"
+    as me bash "$SCRIPT" --remove-key --alias server1 --pubkey "$ME/extra.pub" </dev/null >"$LOG" 2>&1; rc=$?
+    check "fails" refused
+    check "says why" logged "Could not update authorized_keys"
+    check "file unchanged" cmp /home/srv/.ssh/authorized_keys /root/before
+}
+test_remove_key_bash() { remove_key_with_login_shell bash; }
+test_remove_key_tcsh() { remove_key_with_login_shell tcsh; }
+test_remove_key_fish() { remove_key_with_login_shell fish; }
 
 # --- keys shared between entries ----------------------------------------------
 
